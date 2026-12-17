@@ -40,23 +40,32 @@ app.get('/api/pr', async (req, res) => {
   const userToken = authHeader && authHeader.split(' ')[1]
   const tokenToUse = (userToken && userToken !== 'null' && userToken !== 'undefined') ? userToken : process.env.GITHUB_TOKEN
 
+  const prUrl = `https://api.github.com/repos/${owner}/${repo}/pulls/${pull_number}`
+  const headers = tokenToUse ? { Authorization: `Bearer ${tokenToUse}` } : {}
+
   try {
-    const response = await fetch(`https://api.github.com/repos/${owner}/${repo}/pulls/${pull_number}`, {
-      headers: { 'Authorization': `Bearer ${tokenToUse}` }
-    })
-    const data = await response.json()
-    const filesRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/pulls/${pull_number}/files`, {
-      headers: { 'Authorization': `Bearer ${tokenToUse}` }
-    })
-    const filesData = await filesRes.json()
-    console.log('filesData received:', filesData)
+    const [response, filesRes] = await Promise.all([
+      fetch(prUrl, { headers }),
+      fetch(`${prUrl}/files?per_page=100`, { headers })
+    ])
+    const failed = [response, filesRes].find(r => !r.ok)
+    if (failed) {
+      const messages = {
+        401: 'Your GitHub sign-in has expired. Sign in again.',
+        403: 'GitHub refused the request. You may have hit its rate limit, so try again in a few minutes.',
+        404: 'GitHub could not find it. Check the link, or sign in if the repository is private.'
+      }
+      return res.status(failed.status).json({ error: messages[failed.status] || `GitHub returned an error (${failed.status}).` })
+    }
+    const [data, filesData] = await Promise.all([response.json(), filesRes.json()])
     res.json({
-      title: data?.title || 'Invalid PR',
+      title: data.title,
       author: data?.user?.login || 'unknown',
       state: data?.state || 'closed',
       additions: data?.additions || 0,
       deletions: data?.deletions || 0,
-      files: (filesData || []).map(f => ({ 
+      changed_files: data.changed_files,
+      files: filesData.map(f => ({ 
         filename: f.filename, 
         patch: f.patch, 
         additions: f.additions, 
@@ -77,7 +86,13 @@ app.get('/api/history', async (req, res) => {
     if (error) throw error;
 
     // We make sure the IDs are clean before sending to frontend
-    const uniquePrs = Array.from(new Map(data.map(item => [cleanId(item.pr_id), item])).values());
+    // Rows are newest first, so keep the first one seen for each PR
+    const latest = new Map();
+    for (const item of data) {
+      const id = cleanId(item.pr_id);
+      if (!latest.has(id)) latest.set(id, { ...item, pr_id: id });
+    }
+    const uniquePrs = [...latest.values()];
     res.json(uniquePrs);
   } catch (err) { res.status(500).json([]) }
 })
@@ -124,14 +139,35 @@ app.get('/api/auth/callback', async (req, res) => {
   } catch (e) { res.status(500).send("Auth failed") }
 })
 
+const sendViewerCount = (prId, leaving = 0) => {
+  const clients = io.sockets.adapter.rooms.get(prId)
+  io.to(prId).emit('update-viewer-count', Math.max(0, (clients ? clients.size : 0) - leaving))
+}
+
 io.on('connection', (socket) => {
   socket.on('join-pr', async (rawPrId) => {
     const prId = cleanId(rawPrId)
     socket.join(prId)
-    const clients = io.sockets.adapter.rooms.get(prId)
-    io.to(prId).emit('update-viewer-count', clients ? clients.size : 0)
+    sendViewerCount(prId)
     const { data } = await supabase.from('comments').select('*').eq('pr_id', prId).order('created_at', { ascending: true })
     if (data) socket.emit('load-comments', data)
+  })
+
+  socket.on('leave-pr', (rawPrId) => {
+    const prId = cleanId(rawPrId)
+    socket.leave(prId)
+    sendViewerCount(prId)
+  })
+
+  // 'disconnecting' fires while the socket is still counted in its rooms
+  socket.on('disconnecting', () => {
+    for (const room of socket.rooms) if (room !== socket.id) sendViewerCount(room, 1)
+  })
+
+  socket.on('share-explanation', (data) => {
+    const prId = cleanId(data.prId)
+    if (!socket.rooms.has(prId)) return
+    socket.to(prId).emit('receive-shared-explanation', { filename: data.filename, explanation: data.explanation })
   })
 
   socket.on('send-comment', async (data) => {
